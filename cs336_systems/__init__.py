@@ -1,6 +1,15 @@
-import importlib.metadata
+"""CS336 Systems & Distributed LLM Training package."""
 
-try:
-    __version__ = importlib.metadata.version("cs336-systems")
-except importlib.metadata.PackageNotFoundError:
-    pass
+from cs336_systems.ddp import DDPBucketed, DDPIndividualParameters
+from cs336_systems.flash_attention import FlashAttentionPyTorch, FlashAttentionTriton
+from cs336_systems.fsdp import FSDP
+from cs336_systems.sharded_optimizer import ShardedOptimizer
+
+__all__ = [
+    "DDPBucketed",
+    "DDPIndividualParameters",
+    "FSDP",
+    "FlashAttentionPyTorch",
+    "FlashAttentionTriton",
+    "ShardedOptimizer",
+]
