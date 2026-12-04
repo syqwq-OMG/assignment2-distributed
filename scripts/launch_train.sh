@@ -56,12 +56,10 @@ else
     TORCHRUN_CMD=(uv run torchrun)
 fi
 
-# Calibrated for 2 x A100-80GB, xl (~1.5B), seqlen=4096, 8-hour wall-clock budget (~5,000 steps):
-#   - micro_batch_size=2, grad_accum_steps=8, world_size=2 -> global_bs=32 -> 131,072 tokens/step
-#   - activation_checkpointing=half fits comfortably in 80GB (~42GB peak) while ~15-20% faster than full block AC
-#   - LRs scaled for 48-layer d_model=1600 (muon_lr=2e-3, adam_lr=6e-4, embed_lr=1.5e-3) with grad_clip=1.0 safety net
-#   - ema_decay=0.99 (~100-step window) tracks the final 20% WSD linear cooldown without lagging
-#   - eval_interval=100 (~50 evals over 8h -> last 8 evals land cleanly in the final cooldown tail)
+# Sweep-validated optimal config for 2 x A100-80GB, xl_gpt2 (1.58B), seqlen=4096, 8h budget (~8,300 steps / ~545M tok):
+#   - Phase A + B winners: NorMuon (muon_lr=6e-3, adam=1.2e-3, embed=3e-3), 65K tok/step (grad_accum=4),
+#     linear WSD decay_fraction=0.25, ac=half, --compile (~19.1K tok/s, 42.7GB/80GB VRAM), ema_decay=0.995
+#   - eval_interval=150 (~55 evals over 8h -> last 8 evals land cleanly in the final 1h cooldown tail)
 "${TORCHRUN_CMD[@]}" --standalone --nproc_per_node="$NPROC" "${REPO_ROOT}/scripts/train_distributed.py" \
     --data_dir "$DATA_DIR" \
     --output_dir "$OUTPUT_DIR" \
@@ -79,28 +77,29 @@ fi
     --attn_gate \
     --tie_embeddings \
     --activation_checkpointing half \
+    --compile \
     --prefetch \
     --data_sampling shuffled \
     --optimizer normuon \
-    --muon_lr 2e-3 \
-    --learning_rate 6e-4 \
-    --embed_lr 1.5e-3 \
+    --muon_lr 6e-3 \
+    --learning_rate 1.2e-3 \
+    --embed_lr 3.0e-3 \
     --cautious_wd \
-    --muon_momentum_warmup 200 \
+    --muon_momentum_warmup 300 \
     --grad_clip 1.0 \
     --micro_batch_size 2 \
-    --grad_accum_steps 8 \
+    --grad_accum_steps 4 \
     --lr_schedule wsd_time \
     --wsd_decay_shape linear \
-    --decay_fraction 0.20 \
+    --decay_fraction 0.25 \
     --lr_min_ratio 0.067 \
     --warmup_iters 150 \
     --max_time_hours 8.0 \
     --ema \
-    --ema_decay 0.99 \
-    --eval_interval 100 \
-    --eval_time_minutes 15 \
-    --log_interval 5 \
+    --ema_decay 0.995 \
+    --eval_interval 150 \
+    --eval_time_minutes 0 \
+    --log_interval 10 \
     --use_swanlab \
     --swanlab_project "$PROJECT_NAME" \
     --swanlab_run_name "$RUN_NAME" \
