@@ -292,7 +292,7 @@ def optimize_transformer_lm(
             device = mod.q_proj.weight.device
             dtype = mod.q_proj.weight.dtype
             if attn_gate:
-                gate = Linear(mod.d_model, mod.num_heads, device=device, dtype=dtype)
+                gate = Linear(mod.d_model, mod.num_heads).to(device=device, dtype=dtype)
                 with torch.no_grad():
                     gate.weight.zero_()
                 gate.forward = partial(_fast_linear_forward, gate)

@@ -25,7 +25,6 @@ NPROC=$(echo "$GPUS" | awk -F',' '{print NF}')
 export CUDA_VISIBLE_DEVICES="$GPUS"
 export NCCL_IB_DISABLE="${NCCL_IB_DISABLE:-1}"
 export NCCL_P2P_LEVEL="${NCCL_P2P_LEVEL:-NVL}"
-export PYTORCH_CUDA_ALLOC_CONF="expandable_segments:True"
 export OMP_NUM_THREADS=8
 
 MODEL_SIZE="${MODEL_SIZE:-xl_gpt2}"           # xl_gpt2 (~1.5B) | xl_cs336 | 2.7b
