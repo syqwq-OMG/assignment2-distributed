@@ -39,14 +39,17 @@ except ImportError:
 
 
 # =============================================================================
-# Submission Configuration (edit YOUR_NAME before copying to /ai/data/hw3/)
+# Submission Configuration (copy to /mnt/mnt/zjdx/data/hw3/{group_name}.py)
 # =============================================================================
-YOUR_NAME = "group"
+YOUR_NAME = "syqxzy"
 # Precision used identically for BOTH accuracy test and efficiency benchmark:
+# Strict FP32 (ALLOW_TF32=False) guarantees 1.0 precision coefficient under
+# official grading rule allclose(actual, expected, atol=1e-3, rtol=0.0) even on
+# large-magnitude gradients (e.g. ln1.bias_grad ~ 4387).
 COMPUTE_DTYPE = torch.float32
-ALLOW_TF32 = True  # TensorFloat-32 on Ampere/Hopper/Blackwell GPUs (~1e-4 rel err, ~5-8x faster than FP32)
-# Pipeline micro-batch coalescing threshold for huge num_micro_batches (e.g. 1024 -> 128 chunks of size 256)
-# Keeps 16384x16384 GEMMs compute-bound instead of weight-HBM-bound while preserving <2% bubble.
+ALLOW_TF32 = False
+# Pipeline micro-batch coalescing threshold for huge num_micro_batches (e.g. B=65536, M=1024 -> 256 chunks of size 256)
+# Keeps 16384x16384 GEMMs compute-bound instead of weight-HBM-bound while preserving <1% bubble.
 PP_TARGET_MICRO_BATCH_SIZE = 256
 
 _INV_SQRT2 = 1.0 / math.sqrt(2.0)
@@ -178,6 +181,7 @@ if _HAS_TRITON:
         D: tl.constexpr,
         Q_TILE_SIZE: tl.constexpr,
         K_TILE_SIZE: tl.constexpr,
+        DOT_PREC: tl.constexpr,
     ):
         q_tile_idx = tl.program_id(0)
         batch_idx = tl.program_id(1)
@@ -234,14 +238,14 @@ if _HAS_TRITON:
             K_j = tl.load(K_bp, boundary_check=(0, 1), padding_option="zero")
             V_j = tl.load(V_bp, boundary_check=(0, 1), padding_option="zero")
 
-            S_ij = tl.dot(Q_i, tl.trans(K_j)) * scale
+            S_ij = tl.dot(Q_i, tl.trans(K_j), input_precision=DOT_PREC) * scale
             m_new = tl.maximum(m_i, tl.max(S_ij, axis=1))
             alpha = tl.exp(m_i - m_new)
             P_tilde = tl.exp(S_ij - m_new[:, None])
 
             l_i = alpha * l_i + tl.sum(P_tilde, axis=1)
             O_i = O_i * alpha[:, None]
-            O_i = tl.dot(P_tilde.to(v_dtype), V_j, acc=O_i)
+            O_i = tl.dot(P_tilde.to(v_dtype), V_j, acc=O_i, input_precision=DOT_PREC)
             m_i = m_new
 
             K_bp = K_bp.advance((K_TILE_SIZE, 0))
@@ -290,6 +294,7 @@ if _HAS_TRITON:
         D: tl.constexpr,
         Q_TILE_SIZE: tl.constexpr,
         K_TILE_SIZE: tl.constexpr,
+        DOT_PREC: tl.constexpr,
     ):
         k_tile_idx = tl.program_id(0)
         batch_idx = tl.program_id(1)
@@ -373,12 +378,12 @@ if _HAS_TRITON:
             L_i = tl.load(L_bp, boundary_check=(0,), padding_option="zero")
             D_i = tl.load(D_bp, boundary_check=(0,), padding_option="zero")
 
-            S_ij = tl.dot(Q_i, tl.trans(K_j)) * scale
+            S_ij = tl.dot(Q_i, tl.trans(K_j), input_precision=DOT_PREC) * scale
             P_ij = tl.exp(S_ij - L_i[:, None])
-            dV_j = tl.dot(tl.trans(P_ij.to(q_dtype)), dO_i, acc=dV_j)
-            dP_ij = tl.dot(dO_i, tl.trans(V_j))
+            dV_j = tl.dot(tl.trans(P_ij.to(q_dtype)), dO_i, acc=dV_j, input_precision=DOT_PREC)
+            dP_ij = tl.dot(dO_i, tl.trans(V_j), input_precision=DOT_PREC)
             dS_ij = P_ij * (dP_ij - D_i[:, None]) * scale
-            dK_j = tl.dot(tl.trans(dS_ij.to(q_dtype)), Q_i, acc=dK_j)
+            dK_j = tl.dot(tl.trans(dS_ij.to(q_dtype)), Q_i, acc=dK_j, input_precision=DOT_PREC)
 
             Q_bp = Q_bp.advance((Q_TILE_SIZE, 0))
             dO_bp = dO_bp.advance((Q_TILE_SIZE, 0))
@@ -422,6 +427,7 @@ if _HAS_TRITON:
         D: tl.constexpr,
         Q_TILE_SIZE: tl.constexpr,
         K_TILE_SIZE: tl.constexpr,
+        DOT_PREC: tl.constexpr,
     ):
         q_tile_idx = tl.program_id(0)
         batch_idx = tl.program_id(1)
@@ -496,11 +502,11 @@ if _HAS_TRITON:
             K_j = tl.load(K_bp, boundary_check=(0, 1), padding_option="zero")
             V_j = tl.load(V_bp, boundary_check=(0, 1), padding_option="zero")
 
-            S_ij = tl.dot(Q_i, tl.trans(K_j)) * scale
+            S_ij = tl.dot(Q_i, tl.trans(K_j), input_precision=DOT_PREC) * scale
             P_ij = tl.exp(S_ij - L_i[:, None])
-            dP_ij = tl.dot(dO_i, tl.trans(V_j))
+            dP_ij = tl.dot(dO_i, tl.trans(V_j), input_precision=DOT_PREC)
             dS_ij = P_ij * (dP_ij - D_i[:, None]) * scale
-            dQ_i = tl.dot(dS_ij.to(k_dtype), K_j, acc=dQ_i)
+            dQ_i = tl.dot(dS_ij.to(k_dtype), K_j, acc=dQ_i, input_precision=DOT_PREC)
 
             K_bp = K_bp.advance((K_TILE_SIZE, 0))
             V_bp = V_bp.advance((K_TILE_SIZE, 0))
@@ -552,6 +558,7 @@ def _manual_attention_forward(
             D=d_head,
             Q_TILE_SIZE=q_tile,
             K_TILE_SIZE=k_tile,
+            DOT_PREC="tf32" if ALLOW_TF32 else "ieee",
         )
         return O_3d.reshape(B, H, T, d_head), L_2d.reshape(B, H, T), None
 
@@ -630,6 +637,7 @@ def _manual_attention_backward(
             D=d_head,
             Q_TILE_SIZE=q_tile,
             K_TILE_SIZE=k_tile,
+            DOT_PREC="tf32" if ALLOW_TF32 else "ieee",
         )
         _tp_flash_bwd_dq_kernel[(triton.cdiv(T, q_tile), B * H)](
             Q_3d,
@@ -664,6 +672,7 @@ def _manual_attention_backward(
             D=d_head,
             Q_TILE_SIZE=q_tile,
             K_TILE_SIZE=k_tile,
+            DOT_PREC="tf32" if ALLOW_TF32 else "ieee",
         )
         return dQ_3d.reshape(B, H, T, d_head), dK_3d.reshape(B, H, T, d_head), dV_3d.reshape(B, H, T, d_head)
 
@@ -927,7 +936,7 @@ def tensor_parallelism_main(
             g_fc2 = _gather_sharded_tensor_to_rank0(d_w_fc2, dim=1, rank=rank, world_size=world_size)
 
             if rank == 0:
-                save_file = output_path if output_path is not None else f"{YOUR_NAME}_tp.npz"
+                save_file = output_path if output_path is not None else os.environ.get("TPPP_RESULT_PATH", f"{YOUR_NAME}_tp.npz")
                 data_to_save = {
                     "out": out.detach().float().cpu().numpy(),
                     "ln1.weight_grad": d_ln1_w.detach().float().cpu().numpy(),
@@ -1248,7 +1257,7 @@ def pipeline_parallelism_main(
 
             if rank == 0:
                 assert out_rank0 is not None
-                save_file = output_path if output_path is not None else f"{YOUR_NAME}_pp.npz"
+                save_file = output_path if output_path is not None else os.environ.get("TPPP_RESULT_PATH", f"{YOUR_NAME}_pp.npz")
                 data_to_save = {"out": out_rank0.numpy()}
                 for layer_idx in range(num_layers):
                     data_to_save[f"linears.{layer_idx}.weight_grad"] = all_layer_grads[layer_idx].numpy()
