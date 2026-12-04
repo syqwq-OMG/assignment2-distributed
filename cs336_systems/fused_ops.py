@@ -165,68 +165,66 @@ def _fast_linear_forward(self: Linear, x: torch.Tensor) -> torch.Tensor:
     return F.linear(x, self.weight)
 
 
-def _make_fast_attn_forward(attn_backend: str, qk_norm: bool = False):
-    """Create an optimized CausalMultiHeadSelfAttention.forward that avoids O(T^2) mask allocation."""
+def _fast_attn_forward(
+    self: CausalMultiHeadSelfAttention, x: torch.Tensor, token_positions: torch.Tensor | None = None
+):
+    """Shared class-level optimized CausalMultiHeadSelfAttention.forward (1 Dynamo graph across all layers)."""
+    attn_backend = getattr(self, "_attn_backend", "sdpa")
+    qk_norm = getattr(self, "_qk_norm", False)
+    *batch_dims, sequence_length, d_model = x.size()
+    assert d_model == self.d_model
 
-    def fast_attn_forward(
-        self: CausalMultiHeadSelfAttention, x: torch.Tensor, token_positions: torch.Tensor | None = None
-    ):
-        *batch_dims, sequence_length, d_model = x.size()
-        assert d_model == self.d_model
+    Q = self.q_proj(x)
+    K = self.k_proj(x)
+    V = self.v_proj(x)
 
-        Q = self.q_proj(x)
-        K = self.k_proj(x)
-        V = self.v_proj(x)
+    Q, K, V = (rearrange(t, "... seq (heads d) -> ... heads seq d", heads=self.num_heads) for t in (Q, K, V))
 
-        Q, K, V = (rearrange(t, "... seq (heads d) -> ... heads seq d", heads=self.num_heads) for t in (Q, K, V))
+    if self.positional_encoder is not None:
+        if token_positions is not None:
+            token_positions = rearrange(token_positions, "... seq -> ... 1 seq")
+        in_dtype = Q.dtype
+        Q = self.positional_encoder(Q, token_positions).to(in_dtype)
+        K = self.positional_encoder(K, token_positions).to(in_dtype)
 
-        if self.positional_encoder is not None:
-            if token_positions is not None:
-                token_positions = rearrange(token_positions, "... seq -> ... 1 seq")
-            in_dtype = Q.dtype
-            Q = self.positional_encoder(Q, token_positions).to(in_dtype)
-            K = self.positional_encoder(K, token_positions).to(in_dtype)
+    if qk_norm:
+        Q = _rms_norm_last(Q)
+        K = _rms_norm_last(K)
 
-        if qk_norm:
-            Q = _rms_norm_last(Q)
-            K = _rms_norm_last(K)
+    attn_scale = getattr(self, "_attn_scale", None)
+    sdpa_scale = None
+    if attn_scale is not None:
+        Q = Q * attn_scale.to(Q.dtype)
+        sdpa_scale = 1.0
 
-        attn_scale = getattr(self, "_attn_scale", None)
-        sdpa_scale = None
+    if attn_backend == "sdpa":
+        attn_output = F.scaled_dot_product_attention(Q, K, V, is_causal=True, scale=sdpa_scale)
+    elif attn_backend == "triton":
         if attn_scale is not None:
-            Q = Q * attn_scale.to(Q.dtype)
-            sdpa_scale = 1.0
+            # FlashAttentionTriton internally scales by 1/sqrt(d_k), so pre-multiply by sqrt(d_k)
+            Q = Q * math.sqrt(self.d_k)
+        attn_output = FlashAttentionTriton.apply(Q, K, V, True)
+    elif attn_backend == "pytorch_fa2":
+        if attn_scale is not None:
+            Q = Q * math.sqrt(self.d_k)
+        attn_output = FlashAttentionPyTorch.apply(Q, K, V, True)
+    else:
+        scale = 1.0 if sdpa_scale == 1.0 else (1.0 / math.sqrt(self.d_k))
+        scores = torch.matmul(Q, K.transpose(-2, -1)) * scale
+        mask = torch.tril(torch.ones((sequence_length, sequence_length), device=x.device, dtype=torch.bool))
+        scores = scores.masked_fill(~mask, float("-inf"))
+        attn_weights = torch.softmax(scores.float(), dim=-1).to(Q.dtype)
+        attn_output = torch.matmul(attn_weights, V)
 
-        if attn_backend == "sdpa":
-            attn_output = F.scaled_dot_product_attention(Q, K, V, is_causal=True, scale=sdpa_scale)
-        elif attn_backend == "triton":
-            if attn_scale is not None:
-                # FlashAttentionTriton internally scales by 1/sqrt(d_k), so pre-multiply by sqrt(d_k)
-                Q = Q * math.sqrt(self.d_k)
-            attn_output = FlashAttentionTriton.apply(Q, K, V, True)
-        elif attn_backend == "pytorch_fa2":
-            if attn_scale is not None:
-                Q = Q * math.sqrt(self.d_k)
-            attn_output = FlashAttentionPyTorch.apply(Q, K, V, True)
-        else:
-            scale = 1.0 if sdpa_scale == 1.0 else (1.0 / math.sqrt(self.d_k))
-            scores = torch.matmul(Q, K.transpose(-2, -1)) * scale
-            mask = torch.tril(torch.ones((sequence_length, sequence_length), device=x.device, dtype=torch.bool))
-            scores = scores.masked_fill(~mask, float("-inf"))
-            attn_weights = torch.softmax(scores.float(), dim=-1).to(Q.dtype)
-            attn_output = torch.matmul(attn_weights, V)
+    attn_gate = getattr(self, "_attn_gate", None)
+    if attn_gate is not None:
+        # Per-head context-dependent output gate (init sigmoid(0)=0.5 -> 2*sigmoid(0)=1.0 identity)
+        g = 2.0 * torch.sigmoid(F.linear(x, attn_gate.weight))  # (..., seq, num_heads)
+        g = rearrange(g, "... seq heads -> ... heads seq 1")
+        attn_output = attn_output * g.to(attn_output.dtype)
 
-        attn_gate = getattr(self, "_attn_gate", None)
-        if attn_gate is not None:
-            # Per-head context-dependent output gate (init sigmoid(0)=0.5 -> 2*sigmoid(0)=1.0 identity)
-            g = 2.0 * torch.sigmoid(F.linear(x, attn_gate.weight))  # (..., seq, num_heads)
-            g = rearrange(g, "... seq heads -> ... heads seq 1")
-            attn_output = attn_output * g.to(attn_output.dtype)
-
-        attn_output = rearrange(attn_output, "... heads seq d_v -> ... seq (heads d_v)").contiguous()
-        return self.output_proj(attn_output)
-
-    return fast_attn_forward
+    attn_output = rearrange(attn_output, "... heads seq d_v -> ... seq (heads d_v)").contiguous()
+    return self.output_proj(attn_output)
 
 
 def optimize_transformer_lm(
@@ -260,10 +258,8 @@ def optimize_transformer_lm(
         activation_checkpointing: 'none', 'block' (every layer), or 'half' (every 2nd layer).
         compile_blocks: Compile individual TransformerBlock modules with `torch.compile`.
     """
-    # 1. Replace einops Linear.forward with fast F.linear on all Linear layers
-    for mod in model.modules():
-        if type(mod) is Linear:
-            mod.forward = partial(_fast_linear_forward, mod)
+    # 1. Replace einops Linear.forward at class level (zero per-instance partial objects for torch.compile)
+    Linear.forward = _fast_linear_forward
 
     # 2. Optional embedding weight tying (must happen BEFORE swapping lm_head so both share the exact Parameter)
     if tie_embeddings:
@@ -285,22 +281,22 @@ def optimize_transformer_lm(
         new_head.weight = old_weight
         model.lm_head = new_head
 
-    # 4. Patch CausalMultiHeadSelfAttention forward with FlashAttention / SDPA + optional QK-Norm / gate / scale
-    attn_fwd = _make_fast_attn_forward(attn_backend, qk_norm=qk_norm)
+    # 4. Patch CausalMultiHeadSelfAttention.forward at class level + configure per-module attributes
+    CausalMultiHeadSelfAttention.forward = _fast_attn_forward
     for mod in model.modules():
         if isinstance(mod, CausalMultiHeadSelfAttention):
             device = mod.q_proj.weight.device
             dtype = mod.q_proj.weight.dtype
+            mod._attn_backend = attn_backend
+            mod._qk_norm = qk_norm
             if attn_gate:
                 gate = Linear(mod.d_model, mod.num_heads).to(device=device, dtype=dtype)
                 with torch.no_grad():
                     gate.weight.zero_()
-                gate.forward = partial(_fast_linear_forward, gate)
                 mod._attn_gate = gate
             if attn_scale:
                 init_scale = 0.1 if qk_norm else (mod.d_k**-0.5)
                 mod._attn_scale = nn.Parameter(torch.tensor(init_scale, device=device, dtype=dtype))
-            mod.forward = partial(attn_fwd, mod)
 
     # 5. Optional zero-init of residual-writing output projections (only when embeddings are untied)
     if zero_init_residual and not tie_embeddings:
@@ -312,7 +308,7 @@ def optimize_transformer_lm(
                     layer.ffn.w2.weight.zero_()
             nn.init.trunc_normal_(model.lm_head.weight, mean=0.0, std=0.005, a=-0.015, b=0.015)
 
-    # 6. Optional torch.compile on each TransformerBlock
+    # 6. Optional torch.compile on each TransformerBlock (all blocks share 1 compiled graph!)
     if compile_blocks:
         for i in range(len(model.layers)):
             model.layers[i] = torch.compile(model.layers[i])
