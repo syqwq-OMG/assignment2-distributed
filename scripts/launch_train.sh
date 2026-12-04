@@ -46,8 +46,9 @@ if [[ -z "${OUTPUT_DIR:-}" ]]; then
     fi
 fi
 
-SWANLAB_PROJECT="${SWANLAB_PROJECT:-Assignment3-DDP}"
-SWANLAB_RUN_NAME="${SWANLAB_RUN_NAME:-${MODEL_SIZE}-${PARALLEL_MODE}-normuon-${NPROC}gpu}"
+PROJECT_NAME="${SWANLAB_PROJECT_NAME:-Assignment3-DDP}"
+RUN_NAME="${SWANLAB_RUN_NAME:-${MODEL_SIZE}-${PARALLEL_MODE}-normuon-${NPROC}gpu}"
+unset SWANLAB_PROJECT
 
 if command -v torchrun >/dev/null 2>&1; then
     TORCHRUN_CMD=(torchrun)
@@ -101,6 +102,6 @@ fi
     --eval_time_minutes 15 \
     --log_interval 5 \
     --use_swanlab \
-    --swanlab_project "$SWANLAB_PROJECT" \
-    --swanlab_run_name "$SWANLAB_RUN_NAME" \
+    --swanlab_project "$PROJECT_NAME" \
+    --swanlab_run_name "$RUN_NAME" \
     "$@"

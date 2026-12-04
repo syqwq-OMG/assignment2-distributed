@@ -304,6 +304,8 @@ def init_swanlab(
         logging.error("未安装 swanlab 库，将仅保存本地 JSONL 日志")
     else:
         try:
+            # Guard against SwanLab 0.10.6 Pydantic _QuoteAwareEnvSettingsSource choking on SWANLAB_PROJECT
+            os.environ.pop("SWANLAB_PROJECT", None)
             # 创建 SwanLab 实验
             swanlab_run = swanlab.init(
                 project=project,
