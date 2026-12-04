@@ -17,8 +17,37 @@ xl = (2 * 1.6 * 6.4 * 48 + 4 * 1.6 * 1.6 * 48 + 2 * 10 * 1.6) / 1024 ~= 1.47B
 
 2.7B = (2 * 2.5 * 10 * 32 + 4 * 2.5 * 2.5 * 32 + 2 * 10 * 2.5) / 1024 ~= 2.4B (is there a problem?)
 
+# 环境与数据
+1. 共享环境
+
+```bash
+source /env/a3/bin/activate
+```
+
+2. DDP实验数据
+
+```bash
+#系统盘（推荐）
+ls /data/owt/*.txt
+
+#备份
+ls -lh /mnt/mnt/zjdx/data/owt/*.txt
+```
+
+3. TP&PP实验数据
+
+```bash
+#系统盘（推荐）
+ls /data/3-parallel-data/
+
+#备份
+ls -lh /mnt/mnt/zjdx/data/3-parallel-data/
+```
+
+/mnt/mnt/zjdx/data文件夹除了两个实验数据文件夹<font style="color:#DF2A3F;">大家为可读权限，其余均可写入，</font>方便大家存储中间数据，辛苦大家做好系统盘空间管理
+
 # Distributed Data Parallel Training
-xl/2.7B 模型，<font style="color:#DF2A3F;">4 * GPU（后续敲定）</font>，OpenWebText 数据集训练 8 小时，实现最小的 valid loss，可以参考以下优化技巧： 
+xl/2.7B 模型，<font style="color:#DF2A3F;">在 2 × NVIDIA A100-SXM4-80GB GPU 上完成所有计算。每个实验任务仅允许使用分配的两张 GPU，不得占用其他学生的 GPU 资源</font>，OpenWebText 数据集训练 8 小时，实现最小的 valid loss，可以参考以下优化技巧： 
 
 + <font style="color:#000000;">Reducing the Number of Communication Calls with Bucketed Parameter Gradients</font>
 + <font style="color:#000000;">Overlapping Computation with Communication of Parameter Gradients</font>
@@ -37,6 +66,836 @@ wget https://huggingface.co/datasets/stanford-cs336/owt-sample/resolve/main/owt_
 gunzip owt_train.txt.gz
 wget https://huggingface.co/datasets/stanford-cs336/owt-sample/resolve/main/owt_valid.txt.gz
 gunzip owt_valid.txt.gz
+```
+
+**<u><font style="color:#000000;"></font></u>**
+
+**<u><font style="color:#000000;"></font></u>**
+
+**<u><font style="color:#000000;">SwanLab config：</font></u>**
+
+由于当前开发机访问 W&B API 存在异常，可考虑仍然**<font style="color:#DF2A3F;">使用W&B offline模式</font>**或者选择**<font style="color:#DF2A3F;"> SwanLab </font>**记录训练过程。
+
+公共环境已安装 SwanLab 0.10.6，并完成在线登录及数据上传测试，大家无需自行安装。
+
+使用方法：
+
+```bash
+source /env/a3/bin/activate
+swanlab login
+```
+
+API Key 可在以下页面获取：  
+[https://swanlab.cn/space/~/settings#development](https://swanlab.cn/space/~/settings#development)
+
+```python
+"""
+SwanLab 配置脚本：
+- 本模块仅提供日志记录和计时功能，训练逻辑需自行实现。
+"""
+
+import os
+import json
+import time
+import logging
+import getpass
+
+from datetime import datetime
+from pathlib import Path
+from typing import Optional, Dict, Any
+
+import torch
+import torch.distributed as dist
+import swanlab
+
+
+# ============================================================
+# 实验基本配置
+# ============================================================
+
+TRAINING_BUDGET_SECONDS = 8 * 3600
+REQUIRED_WORLD_SIZE = 2
+REQUIRED_SEQLEN = 4096
+REQUIRED_VALID_SEQS = 256
+
+DEFAULT_LOGDIR = (
+    f"/mnt/mnt/zjdx/data/intermediate/"
+    f"{getpass.getuser()}/swanlog"
+)
+
+_start_time = None
+_elapsed_offset = 0.0
+_log_file = None
+_log_step = 0
+
+
+# ============================================================
+# DDP 相关辅助函数
+# ============================================================
+
+def _is_main_process() -> bool:
+    """判断当前进程是否为 Rank 0。"""
+
+    if dist.is_available() and dist.is_initialized():
+        return dist.get_rank() == 0
+
+    return int(os.environ.get("RANK", "0")) == 0
+
+
+def _get_world_size() -> int:
+    """获取当前分布式训练的进程数量。"""
+
+    if dist.is_available() and dist.is_initialized():
+        return dist.get_world_size()
+
+    return int(os.environ.get("WORLD_SIZE", "1"))
+
+
+# ============================================================
+# 实验配置提取
+# ============================================================
+
+def _extract_config_from_args(args) -> Dict:
+    """从 args 对象中自动提取实验超参数。"""
+
+    config = {}
+
+    # 模型参数
+    model_params = [
+        "vocab_size",
+        "context_length",
+        "seqlen",
+        "d_model",
+        "num_layers",
+        "num_heads",
+        "d_ff"
+    ]
+
+    # 训练参数
+    training_params = [
+        "batch_size",
+        "micro_batch_size",
+        "gradient_accumulation_steps",
+        "learning_rate",
+        "max_iters",
+        "warmup_iters",
+        "weight_decay",
+        "grad_clip",
+        "optimizer",
+        "seed"
+    ]
+
+    # 设备及计算精度
+    device_params = [
+        "device",
+        "dtype",
+        "world_size"
+    ]
+
+    # 验证配置
+    validation_params = [
+        "eval_interval",
+        "num_eval_batches",
+        "valid_seqs"
+    ]
+
+    # 分词器配置
+    tokenizer_params = [
+        "tokenizer",
+        "tokenizer_path",
+        "special_tokens"
+    ]
+
+    all_params = (
+        model_params
+        + training_params
+        + device_params
+        + validation_params
+        + tokenizer_params
+    )
+
+    for param in all_params:
+        if hasattr(args, param):
+            config[param] = _to_json_value(
+                getattr(args, param)
+            )
+
+    return config
+
+
+def _to_json_value(value):
+    """将常用 Python 对象和 Tensor 转换为可序列化数据。"""
+
+    if isinstance(value, torch.Tensor):
+
+        value = value.detach().cpu()
+
+        if value.numel() == 1:
+            return value.item()
+
+        return value.tolist()
+
+    if isinstance(value, Path):
+        return str(value)
+
+    if isinstance(value, torch.dtype):
+        return str(value)
+
+    if isinstance(value, torch.device):
+        return str(value)
+
+    if isinstance(value, (list, tuple)):
+        return [_to_json_value(v) for v in value]
+
+    if isinstance(value, dict):
+        return {
+            str(k): _to_json_value(v)
+            for k, v in value.items()
+        }
+
+    if isinstance(value, (str, int, float, bool, type(None))):
+        return value
+
+    if hasattr(value, "item"):
+        try:
+            return value.item()
+        except (ValueError, TypeError):
+            pass
+
+    return str(value)
+
+
+# ============================================================
+# 本地日志记录
+# ============================================================
+
+def _write_local_log(data: Dict):
+    """将实验指标保存为本地 JSONL 日志。"""
+
+    if not _is_main_process():
+        return
+
+    if _log_file is None:
+        raise RuntimeError("请先调用 init_swanlab()")
+
+    record = {
+        key: _to_json_value(value)
+        for key, value in data.items()
+    }
+
+    with open(_log_file, "a", encoding="utf-8") as f:
+
+        f.write(
+            json.dumps(
+                record,
+                ensure_ascii=False
+            ) + "\n"
+        )
+
+        f.flush()
+
+
+# ============================================================
+# SwanLab 初始化
+# ============================================================
+
+def init_swanlab(
+    args=None,
+    model=None,
+    project: str = None,
+    workspace: str = None,
+    run_name: str = None,
+    config: Dict = None,
+    log_config: bool = True,
+    mode: str = None,
+    logdir: str = None
+) -> Optional[Any]:
+    """
+    初始化 SwanLab。
+
+    仅 Rank 0 执行初始化。
+    SwanLab 初始化阶段不开始正式训练计时。
+    """
+
+    global _log_file
+    global _log_step
+    global _start_time
+    global _elapsed_offset
+
+    if not _is_main_process():
+        return None
+
+    _log_step = 0
+    _start_time = None
+    _elapsed_offset = 0.0
+
+    if not log_config:
+        config = {}
+
+    elif config is None and args is not None:
+        config = _extract_config_from_args(args)
+
+    elif config is None:
+        config = {}
+
+    config = dict(config)
+
+    # 从命令行参数中读取实验配置
+    if args is not None:
+
+        project = project or getattr(
+            args, "swanlab_project", None
+        )
+
+        workspace = workspace or getattr(
+            args, "swanlab_workspace", None
+        )
+
+        run_name = run_name or getattr(
+            args, "swanlab_run_name", None
+        )
+
+        mode = mode or getattr(
+            args, "swanlab_mode", None
+        )
+
+        logdir = logdir or getattr(
+            args, "swanlab_logdir", None
+        )
+
+    project = project or "Assignment3-DDP"
+
+    run_name = run_name or (
+        f"ddp-{datetime.now().strftime('%Y%m%d-%H%M%S')}"
+    )
+
+    mode = mode or os.environ.get(
+        "SWANLAB_MODE", "online"
+    )
+
+    if mode not in ("online", "offline"):
+        raise ValueError(
+            "正式实验仅支持 online 和 offline 模式"
+        )
+
+    logdir = logdir or os.environ.get(
+        "SWANLAB_LOGDIR", DEFAULT_LOGDIR
+    )
+
+    logdir = Path(logdir).resolve()
+
+    logdir.mkdir(parents=True, exist_ok=True)
+
+    # 每次实验使用独立的本地训练日志
+    _log_file = logdir / f"training-{time.time_ns()}.jsonl"
+
+    # 记录实验要求及实际环境
+    config.update({
+        "world_size": _get_world_size(),
+        "required_world_size": REQUIRED_WORLD_SIZE,
+        "required_seqlen": REQUIRED_SEQLEN,
+        "required_valid_seqs": REQUIRED_VALID_SEQS,
+        "training_budget_hours": 8,
+        "pytorch_version": str(torch.__version__),
+        "cuda_version": torch.version.cuda,
+        "swanlab_version": swanlab.__version__,
+        "swanlab_mode_requested": mode
+    })
+
+    if model is not None:
+        config["num_parameters"] = sum(
+            p.numel() for p in model.parameters()
+        )
+
+    config = _to_json_value(config)
+
+    # 创建 SwanLab 实验
+    swanlab_run = swanlab.init(
+        project=project,
+        workspace=workspace,
+        experiment_name=run_name,
+        config=config,
+        logdir=str(logdir),
+        mode=mode,
+        on_online_error="offline"
+    )
+
+    # Loss vs Iteration
+    swanlab.define_metric(
+        "train/loss",
+        x_axis="train/iteration"
+    )
+
+    swanlab.define_metric(
+        "val/loss",
+        x_axis="val/iteration"
+    )
+
+    swanlab.define_metric(
+        "train/lr",
+        x_axis="train/iteration"
+    )
+
+    swanlab.define_metric(
+        "train/grad_norm",
+        x_axis="train/iteration"
+    )
+
+    # Loss vs Time
+    swanlab.define_metric(
+        "train/loss_vs_time",
+        x_axis="time/elapsed_hours"
+    )
+
+    swanlab.define_metric(
+        "val/loss_vs_time",
+        x_axis="time/elapsed_hours"
+    )
+
+    # 记录实验初始化信息
+    _write_local_log({
+        "event": "initialization",
+        "wall_time": datetime.now().isoformat(
+            timespec="milliseconds"
+        ),
+        "project": project,
+        "run_name": run_name,
+        "config": config
+    })
+
+    logging.info("SwanLab 初始化成功")
+    logging.info("Project: %s", project)
+    logging.info("Run name: %s", run_name)
+    logging.info("Local log file: %s", _log_file)
+
+    return swanlab_run
+
+
+# ============================================================
+# 正式训练计时
+# ============================================================
+
+def start_training_timer(elapsed_offset: float = 0.0):
+    """
+    正式训练开始前调用。
+
+    elapsed_offset:
+        断点续训时传入之前已经使用的累计训练时间，
+        单位为秒。续训不能重新计算 8 小时预算。
+    """
+
+    global _start_time
+    global _elapsed_offset
+
+    if elapsed_offset < 0:
+        raise ValueError("elapsed_offset 不能为负数")
+
+    _elapsed_offset = float(elapsed_offset)
+
+    _start_time = time.perf_counter()
+
+    if _is_main_process():
+
+        _write_local_log({
+            "event": "training_start",
+            "wall_time": datetime.now().isoformat(
+                timespec="milliseconds"
+            ),
+            "elapsed_offset": _elapsed_offset
+        })
+
+        logging.info(
+            "正式训练开始，累计已用时间 %.2f 秒",
+            _elapsed_offset
+        )
+
+
+def get_elapsed_time() -> float:
+    """获取累计正式训练时间，单位为秒。"""
+
+    if _start_time is None:
+        raise RuntimeError(
+            "请在正式训练前调用 start_training_timer()"
+        )
+
+    return (
+        _elapsed_offset
+        + time.perf_counter()
+        - _start_time
+    )
+
+
+def get_remaining_time() -> float:
+    """获取剩余训练时间，单位为秒。"""
+
+    return max(
+        0.0,
+        TRAINING_BUDGET_SECONDS - get_elapsed_time()
+    )
+
+
+def training_budget_exceeded() -> bool:
+    """判断是否已经达到 8 小时训练预算。"""
+
+    return get_elapsed_time() >= TRAINING_BUDGET_SECONDS
+
+
+# ============================================================
+# SwanLab 指标上传
+# ============================================================
+
+def _log_to_swanlab(swanlab_run, log_data: Dict):
+    """上传指标，使用独立且单调递增的日志 Step。"""
+
+    global _log_step
+
+    if swanlab_run is None:
+        return
+
+    try:
+
+        swanlab.log(
+            log_data,
+            step=_log_step
+        )
+
+    except Exception as e:
+
+        logging.error(
+            "SwanLab 指标记录失败，"
+            "指标已保存至本地 JSONL 日志: %s",
+            e
+        )
+
+    finally:
+
+        _log_step += 1
+
+
+# ============================================================
+# 训练指标记录
+# ============================================================
+
+def log_training_metrics(
+    swanlab_run,
+    iteration: int,
+    loss: float,
+    learning_rate: float,
+    grad_norm: float,
+    **kwargs
+):
+    """
+    记录训练指标。
+
+    iteration:
+        当前训练迭代次数。
+
+    loss:
+        双卡汇总后的全局 Train Loss。
+
+    learning_rate:
+        当前学习率。
+
+    grad_norm:
+        当前梯度范数。
+
+    kwargs:
+        可额外记录吞吐量、显存占用等指标。
+    """
+
+    if not _is_main_process():
+        return
+
+    elapsed_time = get_elapsed_time()
+
+    log_data = {
+        "train/iteration": int(iteration),
+        "train/loss": float(loss),
+        "train/lr": float(learning_rate),
+        "train/grad_norm": float(grad_norm),
+
+        "time/elapsed_seconds": elapsed_time,
+        "time/elapsed_hours": elapsed_time / 3600,
+
+        "train/loss_vs_time": float(loss),
+
+        "train/within_budget": int(
+            elapsed_time <= TRAINING_BUDGET_SECONDS
+        )
+    }
+
+    # 额外指标不能覆盖核心实验指标
+    extra_metrics = {
+        key: _to_json_value(value)
+        for key, value in kwargs.items()
+    }
+
+    extra_metrics.update(log_data)
+
+    log_data = extra_metrics
+
+    # 优先保存本地日志
+    _write_local_log({
+        **log_data,
+        "event": "train",
+        "wall_time": datetime.now().isoformat(
+            timespec="milliseconds"
+        )
+    })
+
+    # 上传 SwanLab
+    _log_to_swanlab(swanlab_run, log_data)
+
+    logging.info(
+        "Train | iteration=%d | elapsed=%.2fs | "
+        "loss=%.6f | grad_norm=%.6f | lr=%.8g",
+        iteration,
+        elapsed_time,
+        float(loss),
+        float(grad_norm),
+        float(learning_rate)
+    )
+
+
+# ============================================================
+# 验证指标记录
+# ============================================================
+
+def log_validation_metrics(
+    swanlab_run,
+    iteration: int,
+    val_loss: float,
+    val_shape,
+    valid_seqs: int,
+    valid_tokens: int,
+    **kwargs
+):
+    """
+    记录完整验证过程的指标。
+
+    iteration:
+        当前验证对应的训练迭代次数。
+
+    val_loss:
+        双卡汇总后的全局 Validation Loss。
+
+    val_shape:
+        完整验证数据的逻辑 Shape，
+        正常情况下应为 (256, 4096)。
+
+    valid_seqs:
+        本次完整验证实际处理的序列总数。
+
+    valid_tokens:
+        本次完整验证实际参与 Loss 计算的 Token 数量。
+    """
+
+    if not _is_main_process():
+        return
+
+    elapsed_time = get_elapsed_time()
+
+    val_shape = tuple(int(v) for v in val_shape)
+
+    if len(val_shape) != 2:
+        raise ValueError(
+            "val_shape 应为二维 Shape，例如 (256, 4096)"
+        )
+
+    # 检查验证数据是否满足实验要求
+    valid_config_ok = (
+        val_shape == (
+            REQUIRED_VALID_SEQS,
+            REQUIRED_SEQLEN
+        )
+        and int(valid_seqs) == REQUIRED_VALID_SEQS
+        and 0 < int(valid_tokens)
+        <= REQUIRED_VALID_SEQS * REQUIRED_SEQLEN
+    )
+
+    if not valid_config_ok:
+
+        logging.warning(
+            "验证数据配置不符合实验要求："
+            "shape=%s, valid_seqs=%s, valid_tokens=%s",
+            val_shape,
+            valid_seqs,
+            valid_tokens
+        )
+
+    log_data = {
+        "val/iteration": int(iteration),
+        "val/loss": float(val_loss),
+
+        "val/shape_0": int(val_shape[0]),
+        "val/shape_1": int(val_shape[1]),
+
+        "val/num_sequences": int(valid_seqs),
+        "val/num_tokens": int(valid_tokens),
+
+        "val/config_valid": int(valid_config_ok),
+
+        "time/elapsed_seconds": elapsed_time,
+        "time/elapsed_hours": elapsed_time / 3600,
+
+        "val/loss_vs_time": float(val_loss),
+
+        "val/within_budget": int(
+            elapsed_time <= TRAINING_BUDGET_SECONDS
+        )
+    }
+
+    extra_metrics = {
+        key: _to_json_value(value)
+        for key, value in kwargs.items()
+    }
+
+    extra_metrics.update(log_data)
+
+    log_data = extra_metrics
+
+    # 保存本地验证日志
+    _write_local_log({
+        **log_data,
+        "event": "validation",
+        "wall_time": datetime.now().isoformat(
+            timespec="milliseconds"
+        ),
+        "validation_shape": list(val_shape)
+    })
+
+    # 上传 SwanLab
+    _log_to_swanlab(swanlab_run, log_data)
+
+    logging.info(
+        "Validation | iteration=%d | elapsed=%.2fs | "
+        "loss=%.6f | shape=%s | sequences=%d | "
+        "tokens=%d",
+        iteration,
+        elapsed_time,
+        float(val_loss),
+        str(val_shape),
+        valid_seqs,
+        valid_tokens
+    )
+
+
+# ============================================================
+# 结束 SwanLab 实验
+# ============================================================
+
+def finish_swanlab(swanlab_run):
+    """训练结束后保存最终时间并结束 SwanLab 实验。"""
+
+    if not _is_main_process():
+        return
+
+    if _start_time is not None:
+
+        elapsed_time = get_elapsed_time()
+
+        _write_local_log({
+            "event": "training_finish",
+            "wall_time": datetime.now().isoformat(
+                timespec="milliseconds"
+            ),
+            "elapsed_seconds": elapsed_time,
+            "elapsed_hours": elapsed_time / 3600
+        })
+
+        logging.info(
+            "累计训练时间: %.6f 小时",
+            elapsed_time / 3600
+        )
+
+    if swanlab_run is not None:
+
+        try:
+            swanlab.finish()
+
+        except Exception as e:
+            logging.error(
+                "SwanLab 结束记录失败: %s",
+                e
+            )
+
+    logging.info("SwanLab 实验记录结束")
+    logging.info("本地训练日志: %s", _log_file)
+
+
+# ============================================================
+# 命令行参数
+# ============================================================
+
+def add_swanlab_args(parser):
+    """向学生训练脚本的 ArgumentParser 添加参数。"""
+
+    parser.add_argument(
+        "--use_swanlab",
+        action="store_true",
+        default=True,
+        help="启用 SwanLab 实验记录"
+    )
+
+    parser.add_argument(
+        "--swanlab_project",
+        type=str,
+        default="Assignment3-DDP",
+        help="SwanLab 项目名称"
+    )
+
+    parser.add_argument(
+        "--swanlab_workspace",
+        type=str,
+        default=None,
+        help="SwanLab 工作空间"
+    )
+
+    parser.add_argument(
+        "--swanlab_run_name",
+        type=str,
+        default=None,
+        help="SwanLab 实验名称"
+    )
+
+    parser.add_argument(
+        "--swanlab_mode",
+        type=str,
+        choices=["online", "offline"],
+        default=None,
+        help="SwanLab 实验记录模式"
+    )
+
+    parser.add_argument(
+        "--swanlab_logdir",
+        type=str,
+        default=None,
+        help="SwanLab 本地日志目录"
+    )
+
+    parser.add_argument(
+        "--eval_interval",
+        type=int,
+        default=500,
+        help="每隔多少训练迭代执行一次验证"
+    )
+
+    parser.add_argument(
+        "--valid_seqs",
+        type=int,
+        default=256,
+        help="每次完整验证的全局序列总数"
+    )
+
+    return parser
+
+
+if __name__ == "__main__":
+
+    print(
+        "这是 SwanLab 配置模块，"
+        "请在 DDP 训练脚本中导入使用。"
+    )
 ```
 
 
@@ -579,8 +1438,7 @@ class EightLayerMLP(nn.Module):
 
 
 def to_fp32_numpy(t: torch.Tensor) -> np.ndarray:
-    return t.detach().cpu().numpy()
-
+    return t.detach().float().cpu().numpy()
 
 def save_data(x, out, model, filename: str):
     data_to_save = {}
@@ -596,7 +1454,7 @@ def save_data(x, out, model, filename: str):
         print(f"{name}_grad: min={data_to_save[f'{name}_grad'].min():.4f}, max={data_to_save[f'{name}_grad'].max():.4f}")
 
     np.savez(filename, **data_to_save)
-    print(f"Saved bf16 inputs & params to: {filename}")
+    print(f"Saved fp32 inputs & params to: {filename}")
     print("Keys:", list(data_to_save.keys()))
 
 
@@ -651,69 +1509,337 @@ if __name__ == "__main__":
     - 精度测试数据使用 float32 数据类型，大家可以自由选择实现模型的精度，例如使用低精度 tf32/bf16 来提升速度，<font style="color:#df2a3f;">但测试精度和测试效率时只能选择同一数据类型，不能前者用高精度、后者用低精度</font>
     - 关注 base models 细节，例如取消了所有 Linear 层的 bias 参数，实现的模型需要和 base model 完全一致
     - 从零开始实现，不使用 torch 实现的 gelu/Linear 等函数模块；如违规，作业最高只获得30%的分数(不确定能否使用时先群里讨论)
-    - 在 <font style="color:#DF2A3F;">4*GPU（具体型号、infra 待确定）</font>上完成所有计算
+    - 在 2 × NVIDIA A100-SXM4-80GB GPU 上完成所有计算。每个实验任务仅允许使用分配的两张 GPU，不得占用其他学生的 GPU 资源。
 + _评测数据：_
-    - _/ai/data/3-parallel-data 目录下的 attention_block_fp32.npz 以及 mlp_fp32.npz_
+    - _/mnt/mnt/zjdx/data/3-parallel-data 目录下的 attention_block_fp32.npz 以及 mlp_fp32.npz_
     - _输入数据：x & weights_
     - _输出数据：out & weights.grad_
-+ _交付/ai/data/hw3/{group_name}.py，包含以下两个函数_
++ _交付/mnt/mnt/zjdx/data/hw3/{group_name}.py，包含以下两个函数_
     - _tensor_parallelism_main 函数_
     - _pipeline_parallelism_main 函数_
-    - _例如/ai/data/hw3/zhangsanlisi.py_
+    - _例如/mnt/mnt/zjdx/data/hw3/zhangsanlisi.py_
 + 评分规则：
     - 效率定基础分(根据效率排名赋分)
-    - 精度定系数(测一个配置点)：对于所有输出 tensor 进行精度对比，然后取平均，精度系数如下：
-        * 通过 1e-3: 1
-        * 通过 1e-2: 0.7
-        * 通过 1e-1: 0.4
-        * 否则：0.1
-+ ~~<font style="color:#df2a3f;">评测脚本：tppp_benchmarking.py</font>~~
+    - 精度定系数(测一个配置点)：对于所有输出 tensor 进行精度对比，然后取平均
+        * 采用allclose(actual, expected, atol=eps, rtol=0) 要求单个 Tensor 中所有元素的绝对误差均不超过对应阈值。TP 和 PP 分别只测试一个固定精度配置点，每个输出 Tensor 独立计算精度系数（通过 1e-3 为 1.0，通过 1e-2 为 0.7，通过 1e-1 为 0.4，否则为 0.1），最后取所有输出 Tensor 精度系数的算术平均。
 
 ```python
-def tensor_parallelism_main(rank: int, world_size: int, input: dict, config: dict):
+import os
+def tensor_parallelism_main(
+    rank: int,
+    world_size: int,
+    input: dict,
+    config: dict
+):
     """
-    可以通过input/config两种方式初始化模型：
-    1) input: dict(str, torch.Tensor), 包含全部输入数据tensor（on cpu），用于测试准确性时的初始化
-    2) config: dict(str, int), 包含模型超参数，使用下方 get_init_params() 函数进行输入以及模型初始化
-        config 传入 {}
-    input与config同时只有1个有效值，另一个必为 None
+    可以通过 input/config 两种方式初始化模型：
 
-    benchmarking时：
-    - config 传入 {'B'=8, 'T'=2048, 'd_model'=8192, 'd_ff'=8192 * 4, 'n_heads'=32}
-    该组参数下单卡40G会CUDA OOM，将d_model减到4096后单卡运行时间为3.78s，供参考
+    1) input: dict(str, torch.Tensor)
+       包含全部输入数据 tensor（on CPU），
+       用于精度测试时的初始化。
+
+    2) config: dict(str, int)
+       包含模型超参数，用于性能测试时
+       的输入及模型初始化。
+
+    input 与 config 同时只有一个有效值，
+    另一个必须为 None。
+
+    Benchmarking 时：
+
+    - GPU: 2 × NVIDIA A100-SXM4-80GB
+    - world_size = 2
+    - config = {
+        "B": 16,
+        "T": 2048,
+        "d_model": 8192,
+        "d_ff": 8192 * 4,
+        "n_heads": 32
+      }
     """
 
-    torch.random.manual_seed(2026 * rank)  # For reproducibility
+    torch.random.manual_seed(2026 * rank)
+
     # init model and data from input/config
+
     # forward & backward
 
-    if input and rank == 0:
-        # 将所有输出结果写到当前目录 {your_name}.npz，格式同input（dtype=float32）
+    if input is not None and rank == 0:
+        # 收集所有输出结果，包括 out 和所有参数梯度
+        # 格式与 input 对应，dtype=float32
+    
         data_to_save = {}
-        np.savez(f"{your_name}_tp.npz", **data_to_save)
-        
+    
+        # TODO: 收集 out 和所有参数梯度
+    
+        result_path = os.environ["TPPP_RESULT_PATH"]
+    
+        np.savez(result_path, **data_to_save)
+            
 
-def pipeline_parallelism_main(rank: int, world_size: int, input: dict, config: dict, num_micro_batches: int = 4):
+def pipeline_parallelism_main(
+    rank: int,
+    world_size: int,
+    input: dict,
+    config: dict,
+    num_micro_batches: int = 4
+):
     """
-    input/config 规则同上；
-    
-    benchmarking时：
-    - config 传入 {'B': 32768, 'D': 16384}，该组参数下单卡40G会CUDA OOM
-    - num_micro_batches 传入 1024
-    - 将B减半后，{'B': 16384, 'D': 16384}的单卡运行时间为14s，供参考
+    input/config 规则同 TP。
+
+    精度测试时：
+
+    - world_size = 2
+    - num_micro_batches = 4
+
+    Benchmarking 时：
+
+    - GPU: 2 × NVIDIA A100-SXM4-80GB
+    - world_size = 2
+    - config = {
+        "B": 65536,
+        "D": 16384
+      }
+    - n_layers = 8
+    - num_micro_batches = 1024
+    - micro_batch_size = 64
+
+    每张 GPU 负责 4 层 MLP。
     """
-    
-    torch.random.manual_seed(2026 * rank)  # For reproducibility
+
+    torch.random.manual_seed(2026 * rank)
+
     # init model and data from input/config
-    # forward & backward
-    
-    if input and rank == 0:
-        # 将所有输出结果写到当前目录 {your_name}.npz，格式同input（dtype=float32）
-        data_to_save = {}
-        np.savez(f"{your_name}_pp.npz", **data_to_save)
 
-def get_init_params(num_inputs: int, num_outputs: int, rank: int, dtype):
-    return torch.randn(num_inputs, num_outputs, device=f"cuda:{rank}", dtype=dtype, requires_grad=True) // math.sqrt(num_outputs))
+    # forward & backward
+
+    if input is not None and rank == 0:
+        # 收集所有输出结果，包括 out 和所有参数梯度
+        # 格式与 input 对应，dtype=float32
+    
+        data_to_save = {}
+    
+        # TODO: 收集 out 和所有参数梯度
+    
+        result_path = os.environ["TPPP_RESULT_PATH"]
+    
+        np.savez(result_path, **data_to_save)
+
+def get_init_params(
+    num_inputs: int,
+    num_outputs: int,
+    rank: int,
+    dtype
+):
+    weight = torch.randn(
+        num_inputs,
+        num_outputs,
+        device=f"cuda:{rank}",
+        dtype=dtype
+    ) / math.sqrt(num_outputs)
+
+    return weight.requires_grad_(True)
+```
+
++ <font style="color:#df2a3f;">评测脚本：tppp_benchmarking.py</font>
+
+```python
+#!/usr/bin/env python3
+"""Assignment 3 TP/PP benchmark. 
+"""
+import argparse
+import importlib.util
+import json
+import math
+import os
+from pathlib import Path
+import signal
+import socket
+import statistics
+import subprocess
+import sys
+import time
+import tempfile
+
+import numpy as np
+import torch
+import torch.multiprocessing as mp
+
+CONFIG = {'tp': {'B':16,'T':2048,'d_model':8192,'d_ff':32768,'n_heads':32},
+          'pp': {'B':65536,'D':16384}}
+FILES = {'tp':'attention_block_fp32.npz','pp':'mlp_fp32.npz'}
+TIERS = [(1e-3,1.0),(1e-2,0.7),(1e-1,0.4)]
+
+
+def worker(rank, submission, task, mode, reference, result, trial_dir):
+    torch.cuda.set_device(rank)
+    sys.path.insert(0, str(Path(submission).parent))
+    spec = importlib.util.spec_from_file_location('student_submission', submission)
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    inputs = None
+    config = None
+    if mode == 'accuracy':
+        with np.load(reference, allow_pickle=False) as z:
+            inputs = {k: torch.from_numpy(z[k]) for k in z.files
+                      if k != 'out' and not k.endswith('_grad')}
+        os.environ['TPPP_RESULT_PATH'] = result
+    else:
+        config = dict(CONFIG[task])
+        os.environ.pop('TPPP_RESULT_PATH', None)
+    fn = getattr(module, 'tensor_parallelism_main' if task == 'tp' else 'pipeline_parallelism_main')
+    torch.cuda.synchronize()
+    torch.cuda.reset_peak_memory_stats()
+    # File rendezvous: synchronize worker starts without taking ownership of NCCL.
+    directory = Path(trial_dir)
+    (directory / f'ready-{rank}').touch()
+    while not all((directory / f'ready-{r}').exists() for r in range(2)):
+        time.sleep(0.01)
+    start = time.perf_counter()
+    if task == 'tp':
+        fn(rank, 2, inputs, config)
+    else:
+        fn(rank, 2, inputs, config, num_micro_batches=4 if mode == 'accuracy' else 1024)
+    torch.cuda.synchronize()
+    elapsed = time.perf_counter() - start
+    stats = {'rank':rank,'seconds':elapsed,
+             'peak_allocated_gib':torch.cuda.max_memory_allocated()/2**30,
+             'peak_reserved_gib':torch.cuda.max_memory_reserved()/2**30}
+    (directory / f'rank-{rank}.json').write_text(json.dumps(stats))
+
+
+def launch(args, task, mode, directory):
+    directory.mkdir(parents=True, exist_ok=False)
+    result = directory / 'student_result.npz'
+    reference = Path(args.data_dir).resolve() / FILES[task]
+    env = os.environ.copy()
+    env['MASTER_ADDR'] = '127.0.0.1'
+    # Free port selection has a small race; evaluate jobs sequentially.
+    with socket.socket() as sock:
+        sock.bind(('127.0.0.1', 0))
+        env['MASTER_PORT'] = str(sock.getsockname()[1])
+    env.setdefault('TORCH_NCCL_ASYNC_ERROR_HANDLING','1')
+    cmd = [sys.executable, str(Path(__file__).resolve()), '--worker',
+           str(Path(args.student_file).resolve()), task, mode, str(reference),
+           str(result), str(directory)]
+    with (directory / 'process.log').open('w') as log:
+        proc = subprocess.Popen(cmd, env=env, cwd=directory, stdout=log,
+                                stderr=subprocess.STDOUT, start_new_session=True)
+        try:
+            rc = proc.wait(timeout=args.timeout)
+        except (subprocess.TimeoutExpired, KeyboardInterrupt):
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            proc.wait()
+            raise
+    if rc:
+        raise RuntimeError(f'Worker exit {rc}; see {directory / "process.log"}')
+    ranks = [json.loads((directory / f'rank-{r}.json').read_text()) for r in range(2)]
+    return {'seconds':max(r['seconds'] for r in ranks),'ranks':ranks}, result
+
+
+def compare(reference, result):
+    details = {}
+    with np.load(reference, allow_pickle=False) as ref, np.load(result, allow_pickle=False) as got:
+        keys = sorted(k for k in ref.files if k == 'out' or k.endswith('_grad'))
+        if not keys:
+            raise ValueError('No reference outputs')
+        for key in keys:
+            a = ref[key]
+            if key not in got.files:
+                details[key] = {'coefficient':0.1,'error':'missing'}
+                continue
+            b = got[key]
+            if a.shape != b.shape or b.dtype != np.float32:
+                details[key] = {'coefficient':0.1,'error':'shape or dtype mismatch'}
+                continue
+            coefficient = 0.1
+            passed = {str(t): True for t,_ in TIERS}
+            max_abs = 0.0
+            # Chunk comparisons to avoid allocating several GiB of temporaries.
+            af, bf = a.reshape(-1), b.reshape(-1)
+            for i in range(0, af.size, 1_000_000):
+                x,y = af[i:i+1_000_000],bf[i:i+1_000_000]
+                if not np.isfinite(x).all() or not np.isfinite(y).all():
+                    passed = {str(t):False for t,_ in TIERS}
+                    max_abs = None
+                    break
+                max_abs = max(max_abs, float(np.max(np.abs(y.astype(np.float64)-x))))
+                for tol,_ in TIERS:
+                    passed[str(tol)] &= bool(np.allclose(y,x,rtol=0.0,atol=tol))
+            for tol,score in TIERS:
+                if passed[str(tol)]:
+                    coefficient = score
+                    break
+            details[key] = {'coefficient':coefficient,'allclose':passed,'max_abs_error':max_abs}
+    return {'precision_coefficient':statistics.mean(d['coefficient'] for d in details.values()),
+            'per_tensor':details}
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument('--student-file',required=True)
+    p.add_argument('--data-dir',default='/data/3-parallel-data')
+    p.add_argument('--output-dir',default='/mnt/mnt/zjdx/data/intermediate/tppp-results')
+    p.add_argument('--task',choices=['tp','pp','both'],default='both')
+    p.add_argument('--warmup',type=int,default=1)
+    p.add_argument('--repeats',type=int,default=3)
+    p.add_argument('--timeout',type=int,default=900,help='seconds per trial, including startup')
+    p.add_argument('--skip-accuracy',action='store_true')
+    p.add_argument('--skip-performance',action='store_true')
+    args=p.parse_args()
+    if args.warmup<0 or args.repeats<1 or args.timeout<1 or (args.skip_accuracy and args.skip_performance):
+        p.error('invalid trial settings')
+    if os.geteuid()==0:
+        p.error('Do not execute student submissions as root; use an unprivileged evaluation account.')
+    if not Path(args.student_file).is_file():
+        p.error('student file not found')
+    if torch.cuda.device_count()!=2:
+        p.error('Expose exactly two GPUs using CUDA_VISIBLE_DEVICES')
+    base=Path(args.output_dir).resolve(); base.mkdir(parents=True,exist_ok=True)
+    out=Path(tempfile.mkdtemp(prefix=Path(args.student_file).stem+'-',dir=base))
+    report={'student_file':str(Path(args.student_file).resolve()),'world_size':2,
+            'gpus':[torch.cuda.get_device_name(i) for i in range(2)],'results':{},
+            'timing_scope':'max of two rank worker wall times; setup/init/forward/backward/cleanup included; fresh processes each trial',
+            'accuracy_rule':'mean per-output tensor coefficient; atol=tolerance, rtol=0'}
+    def save():
+        (out/'benchmark_report.json').write_text(json.dumps(report,indent=2,allow_nan=False))
+    for task in (['tp','pp'] if args.task=='both' else [args.task]):
+        record=report['results'][task]={}
+        if not args.skip_accuracy:
+            try:
+                stats,result=launch(args,task,'accuracy',out/f'{task}-accuracy')
+                record['accuracy']={'status':'ok',**compare(Path(args.data_dir)/FILES[task],result),'trial':stats}
+            except Exception as e:
+                record['accuracy']={'status':'failed','error':str(e)}
+            save()
+        if not args.skip_performance:
+            trials=[]; warmups=[]
+            try:
+                for i in range(args.warmup+args.repeats):
+                    stats,_=launch(args,task,'performance',out/f'{task}-perf-{i}')
+                    (warmups if i<args.warmup else trials).append(stats)
+                    print(task, i, stats,flush=True)
+                record['performance']={'status':'ok','config':CONFIG[task],
+                    'num_micro_batches':1024 if task=='pp' else None,
+                    'median_seconds':statistics.median(t['seconds'] for t in trials),
+                    'warmups':warmups,'trials':trials}
+            except Exception as e:
+                record['performance']={'status':'failed','error':str(e),'trials':trials,'warmups':warmups}
+            save()
+    print(json.dumps(report,indent=2)); print('Report:',out/'benchmark_report.json')
+    return int(any(v['status']=='failed' for r in report['results'].values() for v in r.values()))
+
+
+if __name__=='__main__':
+    if len(sys.argv)>1 and sys.argv[1]=='--worker':
+        mp.spawn(worker,args=tuple(sys.argv[2:]),nprocs=2,join=True)
+    else:
+        sys.exit(main())
+
 ```
 
 <details class="lake-collapse"><summary id="u606ea41d"><span class="ne-text">测试数据明细</span></summary><p id="u48a80cd1" class="ne-p"><span class="ne-text">x: min=-4.9706, max=4.8391</span></p><p id="u985ccd05" class="ne-p"><span class="ne-text">out: min=-5.0560, max=4.9687</span></p><p id="u4a23fc1c" class="ne-p"><span class="ne-text">ln1.weight: min=1.0000, max=1.0000</span></p><p id="u5681b963" class="ne-p"><span class="ne-text">ln1.weight_grad: min=-109.1459, max=128.9334</span></p><p id="u03fc7c2f" class="ne-p"><span class="ne-text">ln1.bias: min=0.0000, max=0.0000</span></p><p id="u3d465229" class="ne-p"><span class="ne-text">ln1.bias_grad: min=-3774.6006, max=4387.1670</span></p><p id="u27eb73d8" class="ne-p"><span class="ne-text">ln2.weight: min=1.0000, max=1.0000</span></p><p id="uc4f0fe44" class="ne-p"><span class="ne-text">ln2.weight_grad: min=-85.5414, max=59.1827</span></p><p id="u5525b1ba" class="ne-p"><span class="ne-text">ln2.bias: min=0.0000, max=0.0000</span></p><p id="u0c49fb24" class="ne-p"><span class="ne-text">ln2.bias_grad: min=-2198.4604, max=2155.7527</span></p><p id="u1b103cd0" class="ne-p"><span class="ne-text">attn.q_proj.weight: min=-0.0312, max=0.0312</span></p><p id="ud00ca6a8" class="ne-p"><span class="ne-text">attn.q_proj.weight_grad: min=-6.1076, max=6.1396</span></p><p id="u8ef1d1fb" class="ne-p"><span class="ne-text">attn.k_proj.weight: min=-0.0312, max=0.0312</span></p><p id="u7aa54daf" class="ne-p"><span class="ne-text">attn.k_proj.weight_grad: min=-5.2478, max=5.7022</span></p><p id="u07db0b0a" class="ne-p"><span class="ne-text">attn.v_proj.weight: min=-0.0312, max=0.0312</span></p><p id="u768647f9" class="ne-p"><span class="ne-text">attn.v_proj.weight_grad: min=-408.1255, max=415.7727</span></p><p id="ubf69bd48" class="ne-p"><span class="ne-text">attn.out_proj.weight: min=-0.0312, max=0.0312</span></p><p id="ufd34c160" class="ne-p"><span class="ne-text">attn.out_proj.weight_grad: min=-182.0162, max=232.7433</span></p><p id="u70694e27" class="ne-p"><span class="ne-text">ffn.fc1.weight: min=-0.0312, max=0.0312</span></p><p id="u187acb23" class="ne-p"><span class="ne-text">ffn.fc1.weight_grad: min=-207.3446, max=211.7830</span></p><p id="u1ef80f66" class="ne-p"><span class="ne-text">ffn.fc2.weight: min=-0.0156, max=0.0156</span></p><p id="u0f5836a0" class="ne-p"><span class="ne-text">ffn.fc2.weight_grad: min=381.3049, max=576.0583</span></p><p id="uf382d867" class="ne-p"><span class="ne-text">Saved bf16 inputs &amp; params to: attention_block_fp32.npz</span></p><p id="u8e806d98" class="ne-p"><span class="ne-text">Keys: ['x', 'out', 'ln1.weight', 'ln1.weight_grad', 'ln1.bias', 'ln1.bias_grad', 'ln2.weight', 'ln2.weight_grad', 'ln2.bias', 'ln2.bias_grad', 'attn.q_proj.weight', 'attn.q_proj.weight_grad', 'attn.k_proj.weight', 'attn.k_proj.weight_grad', 'attn.v_proj.weight', 'attn.v_proj.weight_grad', 'attn.out_proj.weight', 'attn.out_proj.weight_grad', 'ffn.fc1.weight', 'ffn.fc1.weight_grad', 'ffn.fc2.weight', 'ffn.fc2.weight_grad']</span></p><p id="u814e8b43" class="ne-p"><br></p><p id="uf3870a91" class="ne-p"><span class="ne-text">x: min=-4.4814, max=4.7342</span></p><p id="u19541590" class="ne-p"><span class="ne-text">out: min=-0.0003, max=0.0002</span></p><p id="u338ab78a" class="ne-p"><span class="ne-text">linears.0.weight: min=-0.0110, max=0.0110</span></p><p id="ub6ff21a0" class="ne-p"><span class="ne-text">linears.0.weight_grad: min=-9.8917, max=9.0857</span></p><p id="uad038c20" class="ne-p"><span class="ne-text">linears.1.weight: min=-0.0110, max=0.0110</span></p><p id="ud10b49c6" class="ne-p"><span class="ne-text">linears.1.weight_grad: min=-12.7439, max=15.4155</span></p><p id="u7bdb02fc" class="ne-p"><span class="ne-text">linears.2.weight: min=-0.0110, max=0.0110</span></p><p id="ub7c3be6d" class="ne-p"><span class="ne-text">linears.2.weight_grad: min=-18.5076, max=20.3607</span></p><p id="u6f7b4759" class="ne-p"><span class="ne-text">linears.3.weight: min=-0.0110, max=0.0110</span></p><p id="u43a71830" class="ne-p"><span class="ne-text">linears.3.weight_grad: min=-20.1172, max=21.0355</span></p><p id="uc9b6671f" class="ne-p"><span class="ne-text">linears.4.weight: min=-0.0110, max=0.0110</span></p><p id="u13f3b111" class="ne-p"><span class="ne-text">linears.4.weight_grad: min=-22.4746, max=22.7017</span></p><p id="u03d2ea76" class="ne-p"><span class="ne-text">linears.5.weight: min=-0.0110, max=0.0110</span></p><p id="ua50c9ae0" class="ne-p"><span class="ne-text">linears.5.weight_grad: min=-20.6176, max=23.5759</span></p><p id="u4ae65ddf" class="ne-p"><span class="ne-text">linears.6.weight: min=-0.0110, max=0.0110</span></p><p id="u9335a5ab" class="ne-p"><span class="ne-text">linears.6.weight_grad: min=-20.3372, max=19.9608</span></p><p id="u53de1571" class="ne-p"><span class="ne-text">linears.7.weight: min=-0.0110, max=0.0110</span></p><p id="u0bca333c" class="ne-p"><span class="ne-text">linears.7.weight_grad: min=-5.1309, max=5.3119</span></p><p id="u7e0382f1" class="ne-p"><span class="ne-text">Saved bf16 inputs &amp; params to: mlp_fp32.npz</span></p><p id="u3d6cc85b" class="ne-p"><span class="ne-text">Keys: ['x', 'out', 'linears.0.weight', 'linears.0.weight_grad', 'linears.1.weight', 'linears.1.weight_grad', 'linears.2.weight', 'linears.2.weight_grad', 'linears.3.weight', 'linears.3.weight_grad', 'linears.4.weight', 'linears.4.weight_grad', 'linears.5.weight', 'linears.5.weight_grad', 'linears.6.weight', 'linears.6.weight_grad', 'linears.7.weight', 'linears.7.weight_grad']</span></p></details>

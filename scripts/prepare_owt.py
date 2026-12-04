@@ -130,7 +130,13 @@ def tokenize_file(
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Prepare OpenWebText binary token datasets.")
-    parser.add_argument("--data_dir", type=str, default="data/owt", help="Directory for raw & tokenized OWT data.")
+    parser.add_argument("--data_dir", type=str, default="/data/owt", help="Directory containing raw owt_train.txt / owt_valid.txt.")
+    parser.add_argument(
+        "--out_dir",
+        type=str,
+        default=None,
+        help="Output directory for tokenized .bin and meta.json (defaults to --data_dir; set to /mnt/mnt/zjdx/data/intermediate/$USER/owt_bin on read-only /data/owt).",
+    )
     parser.add_argument("--download", action="store_true", help="Download owt_train.txt.gz and owt_valid.txt.gz.")
     parser.add_argument(
         "--tokenizer",
@@ -142,6 +148,8 @@ def main() -> None:
     args = parser.parse_args()
 
     data_dir = Path(args.data_dir)
+    out_dir = Path(args.out_dir) if args.out_dir else data_dir
+    out_dir.mkdir(parents=True, exist_ok=True)
     if args.download:
         download_and_extract(data_dir)
 
@@ -157,14 +165,14 @@ def main() -> None:
     meta = {"tokenizer": args.tokenizer, "vocab_size": vocab_size}
     for split in ("train", "valid"):
         src = data_dir / f"owt_{split}.txt"
-        dst = data_dir / f"owt_{split}.bin"
+        dst = out_dir / f"owt_{split}.bin"
         if not src.exists():
             raise FileNotFoundError(f"Missing {src}. Pass --download or place owt_{split}.txt in {data_dir}.")
         n_tokens, dtype_str = tokenize_file(src, dst, args.tokenizer, args.num_workers)
         meta[f"num_{split}_tokens"] = n_tokens
         meta["dtype"] = dtype_str
 
-    meta_path = data_dir / "meta.json"
+    meta_path = out_dir / "meta.json"
     with open(meta_path, "w", encoding="utf-8") as f:
         json.dump(meta, f, indent=2)
     print(f"[prepare_owt] Saved metadata to {meta_path}: {meta}")

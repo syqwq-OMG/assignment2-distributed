@@ -69,8 +69,8 @@ Based on [doc/topo-table.md](doc/topo-table.md), [doc/assignment3.md](doc/assign
 - [x] `cs336_systems/fused_ops.py`:
   - `ChunkedLinearCrossEntropy` & `ChunkedLMHead`: memory-efficient chunked LM-head + cross-entropy autograd function (FSDP-compatible).
   - `optimize_transformer_lm`: swaps attention with Triton FA2 / PyTorch Flash SDPA, adds optional activation checkpointing (`block`/`half`) and `torch.compile`.
-- [x] `cs336_systems/wandb_config.py`:
-  - Implements the required WandB interface from `doc/assignment3.md` (`init_wandb`, `log_training_metrics`, `log_validation_metrics`, `finish_wandb`, `add_wandb_args`) with fixed per-point timestamp tracking for the `loss_vs_time` plot.
+- [x] `cs336_systems/swanlab_config.py`:
+  - Implements the official SwanLab logging & 8-hour training timer interface from `doc/assignment3.md` (`init_swanlab`, `start_training_timer`, `get_elapsed_time`, `get_remaining_time`, `training_budget_exceeded`, `log_training_metrics`, `log_validation_metrics`, `finish_swanlab`, `add_swanlab_args`) with local JSONL telemetry (`training-*.jsonl`) and online/offline fallback.
 - [x] `scripts/prepare_owt.py`:
   - Downloads (optional) and tokenizes `owt_train.txt` and `owt_valid.txt` using GPT-2 BPE (`tiktoken`) or byte-level/custom vocab into memory-mapped `.bin` files (`uint16`).
 - [x] `scripts/train_distributed.py`:
